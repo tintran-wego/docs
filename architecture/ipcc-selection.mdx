@@ -1,0 +1,408 @@
+---
+title: IPCC Selection
+description: How IPCCs are selected for fare search and booking
+---
+
+# IPCC Selection
+
+This document explains how IPCCs (Industry Pseudo City Codes) are selected and configured for fare searches and bookings in the Flight Shopping system.
+
+## What is IPCC?
+
+**IPCC** (Industry Pseudo City Code) is a credential identifier used to authenticate and access Global Distribution Systems (GDS) like Sabre, Travelport (Galileo/Apollo), and Amadeus. Each IPCC represents a specific set of credentials with associated configuration.
+
+### Key Concepts
+
+| Term | Description |
+|------|-------------|
+| **Fare IPCC** | The IPCC used to search and retrieve fare pricing from GDS |
+| **Booking IPCC** | The IPCC used to create the actual booking/PNR |
+| **PCC** | Pseudo City Code - the underlying GDS location identifier |
+| **Ticketable Airline** | Configuration mapping which airlines can be ticketed with which IPCC |
+
+## IPCC Data Model
+
+```mermaid
+erDiagram
+    IPCC ||--o{ TICKETABLE_AIRLINE : "has"
+    TICKETABLE_AIRLINE }o--|| AIRLINE : "supports"
+    IPCC {
+        string code PK
+        string gdsCode
+        string pcc
+        string siteCode
+        string currencyCode
+        string payoutCurrencyCode
+        string ianaTimezone
+        string vendorCode
+    }
+    TICKETABLE_AIRLINE {
+        int id PK
+        string fareIpcc FK
+        string bookingIpcc FK
+        boolean enabledForBow
+        boolean enabledForHandoff
+        boolean enabledForWegopro
+        string formOfPayment
+    }
+```
+
+### IPCC Properties
+
+<AccordionGroup>
+  <Accordion title="Core Identifiers">
+    | Property | Description | Example |
+    |----------|-------------|---------|
+    | `code` | Unique IPCC identifier | `05WB`, `L9CI` |
+    | `gdsCode` | GDS provider code | `1S` (Sabre), `1G` (Travelport) |
+    | `pcc` | Pseudo City Code | `DXB123` |
+    | `vendorCode` | Vendor/consolidator identifier | `MONDEE`, `WEGO` |
+  </Accordion>
+  
+  <Accordion title="Regional Configuration">
+    | Property | Description | Example |
+    |----------|-------------|---------|
+    | `siteCode` | Associated market/site | `AE`, `SG`, `*` (any) |
+    | `currencyCode` | Fare currency | `AED`, `SGD` |
+    | `payoutCurrencyCode` | Settlement currency | `USD`, `AED` |
+    | `ianaTimezone` | Timezone (IANA format) | `Asia/Dubai` |
+    | `timezone` | UTC offset | `+04:00` |
+  </Accordion>
+</AccordionGroup>
+
+## Selection Flow
+
+```mermaid
+flowchart TB
+    START[Search Request] --> SITE[Identify Site Code]
+    SITE --> GDS[Determine GDS Provider]
+    GDS --> FILTER_IPCC[Filter IPCCs by GDS]
+    
+    FILTER_IPCC --> ROUTE[Check Route Support]
+    ROUTE --> AIRLINE[Match Airline Codes]
+    AIRLINE --> CHANNEL{Channel Type?}
+    
+    CHANNEL -->|MetaSearch| BOW[Filter by enabledForBow]
+    CHANNEL -->|Handoff| HANDOFF[Filter by enabledForHandoff]
+    CHANNEL -->|WegoPro| WEGOPRO[Filter by enabledForWegopro]
+    
+    BOW --> MONDEE{Is Mondee IPCC?}
+    HANDOFF --> MONDEE
+    WEGOPRO --> MONDEE
+    
+    MONDEE -->|Yes| LOCALE[Check Locale Restrictions]
+    MONDEE -->|No| MATCH[Match Ticketable Airlines]
+    LOCALE --> MATCH
+    
+    MATCH --> FARE_IPCC[Select Fare IPCC]
+    FARE_IPCC --> BOOKING_IPCC[Map to Booking IPCC]
+    BOOKING_IPCC --> DONE[Return IPCC Pair]
+```
+
+### Selection Criteria
+
+The IPCC selection process considers multiple factors:
+
+<Steps>
+  <Step title="Site Code Matching">
+    IPCCs are first filtered by the request's site code (market). If no specific match is found, the system falls back to `*` (any site).
+    
+    ```java
+    ticketableAirlines = ticketableAirlineService.getBySiteCode(siteCode);
+    if (CollectionUtils.isEmpty(ticketableAirlines)) {
+      siteCode = ANY_SITE_CODE; // "*"
+      ticketableAirlines = ticketableAirlineService.getBySiteCode(siteCode);
+    }
+    ```
+  </Step>
+  
+  <Step title="GDS Code Filtering">
+    Only IPCCs belonging to the target GDS are considered:
+    - `1S` - Sabre
+    - `1G` - Travelport (Galileo)
+    - `1A` - Amadeus
+  </Step>
+  
+  <Step title="Route Validation">
+    The system checks if the IPCC supports the specific route using WegoFareRoute configuration:
+    
+    | Route Level | Example | Priority |
+    |-------------|---------|----------|
+    | Airport-Airport | `SIN-AIRPORT-BKK-AIRPORT` | Highest |
+    | City-City | `SIN-CITY-BKK-CITY` | Medium |
+    | Country-Country | `SG-COUNTRY-TH-COUNTRY` | Lower |
+    | Any-Country | `*-COUNTRY-TH-COUNTRY` | Lowest |
+  </Step>
+  
+  <Step title="Airline Code Matching">
+    Each ticketable airline configuration specifies which airline codes are supported. The validating carrier and operating carriers must all be supported.
+  </Step>
+  
+  <Step title="Channel Filtering">
+    Different IPCCs are enabled for different channels:
+    - **BOW (Book on Wego)**: Direct booking through Wego
+    - **Handoff**: Redirect to airline/OTA for booking
+    - **WegoPro**: Corporate travel bookings
+  </Step>
+</Steps>
+
+## Special IPCC Types
+
+### Mondee IPCCs
+
+Mondee IPCCs have additional locale-based restrictions:
+
+```mermaid
+flowchart LR
+    MONDEE[Mondee IPCC] --> LOCALE{Locale?}
+    LOCALE -->|English| EN[Extended airline list]
+    LOCALE -->|Non-English| NON_EN[Restricted airline list]
+    
+    EN --> ALLOWED_EN[200+ airlines]
+    NON_EN --> ALLOWED_NON[25 major airlines]
+```
+
+**Known Mondee IPCCs**: `05WB`, `9THJ`
+
+<Accordion title="Mondee Airline Restrictions">
+  **Non-English Locales** (restricted to major carriers):
+  ```
+  AA, AB, AS, AY, BA, CX, CI, CA, CZ, EK, EY, IB, JL, KU, 
+  LH, LX, MU, NZ, NH, OS, QR, QF, RJ, SK, SN, UA
+  ```
+  
+  **English Locales** (extended list):
+  Additional 200+ airlines including regional carriers, LCCs, and smaller operators.
+</Accordion>
+
+## Configuration
+
+### Redis Storage
+
+IPCC data is stored in Static Redis:
+
+```
+Key: flight:ipccs
+Type: Hash
+Field: IPCC ID
+Value: JSON object
+```
+
+Example:
+```json
+{
+  "id": 1,
+  "ipcc": "05WB",
+  "pccId": 1,
+  "vendorCode": "MONDEE",
+  "siteCode": "AE",
+  "currencyCode": "AED",
+  "payoutCurrencyCode": "USD",
+  "ianaTimezone": "Asia/Dubai",
+  "timezone": "+04:00"
+}
+```
+
+### Ticketable Airline Configuration
+
+```json
+{
+  "id": 123,
+  "enabledForBow": true,
+  "enabledForHandoff": true,
+  "enabledForWegopro": false,
+  "bookingIpcc": {
+    "code": "05WB",
+    "gdsCode": "1S"
+  },
+  "fareIpcc": {
+    "code": "05WB",
+    "gdsCode": "1S"
+  },
+  "airlineCodes": ["EK", "QR", "EY"],
+  "siteCodes": ["AE", "SA", "KW"],
+  "formOfPayment": "CREDIT_CARD"
+}
+```
+
+### Adding/Updating IPCCs
+
+<Warning>
+  IPCC changes affect live fare searches and bookings. Always test in staging before production.
+</Warning>
+
+1. **Add IPCC record** to Static Redis
+2. **Configure ticketable airlines** for the IPCC
+3. **Set up WegoFareRoutes** for supported routes
+4. **Add credentials** to the corresponding GDS client configuration
+
+## IPCC Filters in API
+
+Search requests can include IPCC filters to restrict which IPCCs are used:
+
+```json
+{
+  "search": {
+    "searchId": "abc123",
+    "adultsCount": 1,
+    "siteCode": "AE",
+    "currencyCode": "AED",
+    "journeys": [...],
+    "ipccFilters": [
+      {
+        "ipcc": "05WB",
+        "airlineCodes": ["EK", "QR"]
+      },
+      {
+        "ipcc": "L9CI",
+        "airlineCodes": ["*"]
+      }
+    ]
+  }
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `ipcc` | IPCC code to use |
+| `airlineCodes` | List of airline codes to include, or `*` for all |
+
+## Decision Tree
+
+```mermaid
+flowchart TB
+    Q1{Valid IPCC code?}
+    Q1 -->|No| E1[Error: Not found fare IPCC]
+    Q1 -->|Yes| Q2{Validating carrier supported?}
+    
+    Q2 -->|No| E2[Error: Not found validating carrier]
+    Q2 -->|Yes| Q3{Operating carriers supported?}
+    
+    Q3 -->|No| E3[Error: Not found operating carrier]
+    Q3 -->|Yes| Q4{Is Mondee IPCC?}
+    
+    Q4 -->|Yes| Q5{Locale + airline allowed?}
+    Q4 -->|No| SUCCESS[Use IPCC]
+    
+    Q5 -->|No| E4[Error: Fare type not supported]
+    Q5 -->|Yes| SUCCESS
+```
+
+## Examples
+
+### Example 1: Standard Search (UAE Market)
+
+**Request:**
+- Site: `AE`
+- Route: `DXB → BKK`
+- Airline: `EK` (Emirates)
+
+**Selection:**
+1. Filter IPCCs by site code `AE`
+2. Match airline `EK` in ticketable airlines
+3. Check route support for `DXB-BKK`
+4. Select fare IPCC (e.g., `L9CI`)
+5. Map to booking IPCC
+
+### Example 2: WegoPro Search
+
+**Request:**
+- Site: `SG`
+- Route: `SIN → LHR`
+- Channel: WegoPro
+- Preferred Airlines: `SQ`, `BA`
+
+**Selection:**
+1. Filter by `enabledForWegopro = true`
+2. Match preferred airlines exactly
+3. Return only IPCCs supporting both `SQ` and `BA`
+
+### Example 3: Mondee IPCC (Non-English)
+
+**Request:**
+- Site: `AE`
+- Locale: `ar` (Arabic)
+- Airline: `NK` (Spirit)
+
+**Result:** Rejected - `NK` not in allowed non-English airline list
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="No fares returned">
+    **Possible causes:**
+    1. No IPCC configured for the site code
+    2. Route not supported by any IPCC
+    3. Airline not in ticketable airlines
+    
+    **Debug steps:**
+    ```bash
+    # Check IPCC exists
+    redis-cli HGETALL flight:ipccs
+    
+    # Check ticketable airlines
+    redis-cli HGETALL flight:ticketable_airlines
+    
+    # Check fare routes
+    redis-cli HGETALL flight:wego_fare_routes
+    ```
+  </Accordion>
+  
+  <Accordion title="Booking IPCC mismatch">
+    **Symptom:** Fare retrieved but booking fails
+    
+    **Cause:** Fare IPCC → Booking IPCC mapping incorrect
+    
+    **Solution:** Verify `bookingIpccsByFareIpcc` mapping in ticketable airline config
+  </Accordion>
+  
+  <Accordion title="Mondee IPCC rejections">
+    **Symptom:** Fares rejected with "Fare type not supported"
+    
+    **Cause:** Airline not allowed for the locale
+    
+    **Solution:** Check if airline is in the allowed list for the request locale
+  </Accordion>
+  
+  <Accordion title="WegoPro airline restrictions">
+    **Symptom:** Expected fares not showing for WegoPro searches
+    
+    **Cause:** IPCC not enabled for WegoPro or preferred airlines don't match
+    
+    **Solution:** Verify `enabledForWegopro = true` and airline codes match exactly
+  </Accordion>
+</AccordionGroup>
+
+## Monitoring
+
+### Key Metrics
+
+| Metric | Description | Alert Threshold |
+|--------|-------------|-----------------|
+| `ipcc.selection.success` | Successful IPCC selections | N/A |
+| `ipcc.selection.failure` | Failed IPCC selections | >10% |
+| `ipcc.validation.error` | Validation errors by type | >5% |
+| `ipcc.cache.hit_rate` | IPCC cache hit rate | <90% |
+
+### Common Log Patterns
+
+```
+// IPCC not found
+"Not found fare IPCC"
+
+// Carrier not supported
+"Not found validating carrier"
+"Not found operating carrier"
+
+// Mondee rejection
+"Fare type is not supported, fareType: {}, airlineCode: {}, fareIpcc: {}"
+
+// Booking IPCC mapping failure
+"Booking Ipcc not found for GS fare pcc: {}"
+```
+
+## Related Documentation
+
+- [Provider Integrations](/architecture/provider-integrations) - How GDS providers are integrated
+- [Search Flow](/architecture/search-flow) - How search requests are processed
+- [Fare Caching](/architecture/fare-caching) - How fares are cached
