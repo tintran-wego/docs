@@ -45,7 +45,8 @@
             "pages": [
               "architecture/search-flow",
               "architecture/fare-caching",
-              "architecture/provider-integrations"
+              "architecture/provider-integrations",
+              "architecture/ipcc-selection"
             ]
           },
           {
