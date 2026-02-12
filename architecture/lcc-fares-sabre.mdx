@@ -1,0 +1,411 @@
+---
+title: LCC Fares Push to Sabre
+description: How LCC fares are cached and pushed to Sabre for distribution
+---
+
+# LCC Fares Push to Sabre
+
+This document explains how Low-Cost Carrier (LCC) fares are cached and pushed to Sabre's distribution system, enabling these fares to be surfaced through Sabre's global distribution network.
+
+## Overview
+
+LCC airlines often do not participate in traditional GDS (Global Distribution System) channels. To make these fares available through Sabre, Wego implements a fare push mechanism that:
+
+1. Fetches and caches fares from LCC airline APIs
+2. Transforms fares into Sabre's required format
+3. Uploads fare files to Sabre's storage system
+
+```mermaid
+graph LR
+    subgraph "Fare Collection"
+        EAGLE[Eagle Service]
+        LCC[LCC Airlines]
+    end
+
+    subgraph "Processing"
+        CACHE[Fare Cache<br/>ScyllaDB]
+        AGG[Flight Offer<br/>Aggregator]
+    end
+
+    subgraph "Distribution"
+        S3[(S3 Storage)]
+        GCS[(Google Cloud<br/>Storage)]
+        SABRE[Sabre Systems]
+    end
+
+    LCC --> EAGLE
+    EAGLE --> CACHE
+    EAGLE -->|Snapshot Message| AGG
+    AGG --> CACHE
+    AGG --> S3
+    AGG --> GCS
+    S3 --> SABRE
+    GCS --> SABRE
+```
+
+## System Components
+
+### Eagle Service
+
+The **Eagle** service is responsible for:
+
+- Searching and fetching fares from LCC airline APIs
+- Caching fares in ScyllaDB
+- Triggering snapshot creation when `isSupportPushFile` is enabled
+
+When fares are cached, Eagle sends a `CreateSnapshotMessage` to the fare cache snapshot queue:
+
+```json
+{
+  "context": {
+    "createdAt": "2024-01-26T10:30:00.000Z",
+    "expiresAt": "2024-01-27T10:30:00.000Z",
+    "scheduleId": "uuid-1",
+    "jobId": "uuid-2"
+  },
+  "job": {
+    "origin": "SIN",
+    "destination": "BKK",
+    "tripType": "oneway",
+    "providerCode": "d.wego.com",
+    "adultCount": "1",
+    "childCount": "0",
+    "infantCount": "0",
+    "outboundDateList": ["2024-02-15"]
+  }
+}
+```
+
+### Flight Offer Aggregator
+
+The **Flight Offer Aggregator** service consumes snapshot messages and:
+
+1. Fetches fare entities from the fare cache (ScyllaDB)
+2. Validates and transforms fares to Sabre's JSON format
+3. Compresses files (tar.gz) and uploads to storage (S3/GCS)
+
+<Info>
+Repository: [github.com/wego/flight-offer-aggregator](https://github.com/wego/flight-offer-aggregator)
+</Info>
+
+## Data Flow
+
+### Fare Collection and Caching
+
+<Steps>
+  <Step title="Preload Request">
+    The preloading system sends search requests to Eagle with `isSupportPushFile: true` for configured providers.
+  </Step>
+  
+  <Step title="Fare Search">
+    Eagle searches the LCC airline API and receives fare responses.
+  </Step>
+  
+  <Step title="Cache Storage">
+    Fares are normalized and stored in ScyllaDB with TTL (time-to-live) metadata.
+  </Step>
+  
+  <Step title="Snapshot Trigger">
+    Eagle sends a `CreateSnapshotMessage` to the SQS queue for the Flight Offer Aggregator to process.
+  </Step>
+</Steps>
+
+### File Generation and Upload
+
+```mermaid
+sequenceDiagram
+    participant SQS as Snapshot Queue
+    participant FOA as Flight Offer Aggregator
+    participant DB as ScyllaDB
+    participant S3 as S3/GCS
+    participant SABRE as Sabre
+
+    SQS->>FOA: CreateSnapshotMessage
+    FOA->>DB: Fetch fare entities
+    DB-->>FOA: Return fare data
+    
+    FOA->>FOA: Validate fares
+    FOA->>FOA: Transform to Sabre format
+    FOA->>FOA: Compress to tar.gz
+    
+    FOA->>S3: Upload compressed file
+    S3-->>SABRE: File available for ingestion
+```
+
+## File Format
+
+### Sabre Offer Structure
+
+Each fare is transformed into a `SabreOffer` JSON structure:
+
+```json
+{
+  "id": "uuid-fare-id",
+  "source": {
+    "provider": "Wego",
+    "supplier": "d.wego.com",
+    "distributionModel": "API"
+  },
+  "createdAt": "2024-01-26T10:30:00.000Z",
+  "validUntil": "2024-01-27T10:30:00.000Z",
+  "flights": [
+    {
+      "journeyIndex": 0,
+      "departureAirportCode": "SIN",
+      "departureDate": "2024-02-15",
+      "departureTime": "08:30",
+      "arrivalAirportCode": "BKK",
+      "arrivalDate": "2024-02-15",
+      "arrivalTime": "09:45",
+      "operatingAirlineCode": "TR",
+      "marketingAirlineCode": "TR",
+      "marketingFlightNumber": 612,
+      "durationInMinutes": 135
+    }
+  ],
+  "journeys": [
+    {
+      "flightIndices": [0]
+    }
+  ],
+  "totalPrice": {
+    "amount": "125.50",
+    "currencyCode": "SGD"
+  },
+  "items": [
+    {
+      "journeyIndices": [0],
+      "fares": [
+        {
+          "travelers": [
+            { "passengerTypeCode": "ADT" }
+          ],
+          "fareTotal": {
+            "equivalentFare": "110.00",
+            "taxAmount": "15.50",
+            "amount": "125.50",
+            "currencyCode": "SGD"
+          },
+          "validatingAirlineCode": "TR",
+          "fareComponents": [
+            {
+              "fareBasisCode": "ECONOMY",
+              "brand": {
+                "code": "economy",
+                "name": "Economy"
+              },
+              "segmentDetails": [
+                {
+                  "flightIndex": 0,
+                  "bookingClassCode": "EA",
+                  "cabinName": "economy"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+```
+
+### File Naming Convention
+
+Files follow this naming pattern:
+
+```
+{timestamp}-{tripType}-{origin}-{destination}-{travelDate}.tar.gz
+```
+
+Examples:
+- One-way: `1706268600000-OW-SIN-BKK-20240215.tar.gz`
+- Round-trip: `1706268600000-RT-SIN-BKK-20240215-20240220.tar.gz`
+
+### Trip Types
+
+| Trip Type | File Suffix | Date Format |
+|-----------|-------------|-------------|
+| One-way | `OW` | `YYYYMMDD` |
+| Round-trip | `RT` | `YYYYMMDD-YYYYMMDD` |
+
+## Configuration
+
+### Provider Configuration
+
+Providers supporting push file to Sabre are configured in `config.toml`:
+
+```toml
+[provider_codes]
+support_push_file_to_sabre = ["d.wego.com", "another-lcc.com"]
+```
+
+### Preload Request Configuration
+
+When the preloading system creates requests, it checks if the provider supports push file:
+
+```go
+if collection.Contains(s.providerCodes.SupportPushFileToSabre, request.ProviderCode) {
+    request.IsSupportPushFile = true
+}
+```
+
+### Storage Configuration
+
+Files can be uploaded to S3, GCS, or both:
+
+```toml
+[s3]
+endpoint = "https://s3.amazonaws.com"
+region = "us-east-1"
+farecache_bucket_name = "wego-flight-offer-temp-fares-snapshots"
+
+[gcs]
+project_id = "wego-project"
+bucket_name = "wego-sabre-fares"
+```
+
+## Validation
+
+Before uploading, each offer is validated to ensure:
+
+<AccordionGroup>
+  <Accordion title="Required Fields">
+    - Valid UUID for offer ID
+    - Non-empty flights array
+    - Valid departure/arrival airport codes
+    - Valid dates and times
+    - Non-zero total price
+  </Accordion>
+  
+  <Accordion title="Trip Type Matching">
+    - One-way: First flight departs from origin, last flight arrives at destination
+    - Round-trip: Outbound leg goes origin → destination, return leg goes destination → origin
+  </Accordion>
+  
+  <Accordion title="Date Consistency">
+    - Flight dates must match the expected travel dates from the search request
+    - Timezone corrections are applied based on airport IANA timezone
+  </Accordion>
+</AccordionGroup>
+
+Invalid offers are filtered out and logged for investigation.
+
+## Monitoring
+
+### Key Metrics
+
+| Metric | Description | Alert Threshold |
+|--------|-------------|-----------------|
+| `fare_cache.lcc_push.file_to_sabre_count` | Files pushed to Sabre | N/A |
+| `fare_cache.lcc_push.file_to_sabre_validation_failed` | Validation failures | >10% of total |
+| `fare_cache.lcc_push.scheduled_total` | Total offers scheduled for push | N/A |
+
+### Datadog Dashboard
+
+Monitor the LCC push pipeline in Datadog:
+
+```
+fare_cache.lcc_push.file_to_sabre_count{provider_code:*}
+fare_cache.lcc_push.file_to_sabre_validation_failed{provider_code:*}
+```
+
+### Log Patterns
+
+```
+// Successful push
+"LCC push completed, provider: %s, files: %d, offers: %d"
+
+// Validation failure
+"offer validation failed: %s, fareID: %s, pk: %s"
+
+// No fares found
+"no fares found for %s-%s %s"
+```
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="No files being generated">
+    **Possible causes:**
+    1. Provider not in `support_push_file_to_sabre` config
+    2. Preload requests not setting `isSupportPushFile: true`
+    3. No fares in cache for the O&D
+    
+    **Debug steps:**
+    ```bash
+    # Check provider config
+    grep -r "support_push_file_to_sabre" config/
+    
+    # Check SQS messages
+    aws sqs receive-message --queue-url <snapshot-queue-url>
+    
+    # Check ScyllaDB for fares
+    SELECT * FROM fare_cache WHERE provider_code = 'provider' 
+      AND origin = 'SIN' AND destination = 'BKK' LIMIT 10;
+    ```
+  </Accordion>
+  
+  <Accordion title="High validation failure rate">
+    **Symptom:** Many offers failing validation
+    
+    **Common causes:**
+    - Missing required fields in fare data
+    - Timezone issues causing date mismatches
+    - Invalid flight numbers or airport codes
+    
+    **Debug steps:**
+    1. Check logs for specific validation errors
+    2. Verify fare data in ScyllaDB has all required fields
+    3. Check airport timezone data in static-redis
+  </Accordion>
+  
+  <Accordion title="Files not appearing in Sabre">
+    **Symptom:** Files uploaded successfully but not visible in Sabre
+    
+    **Possible causes:**
+    - S3/GCS bucket permissions
+    - Sabre ingestion delay
+    - File format issues
+    
+    **Debug steps:**
+    1. Verify file exists in S3/GCS bucket
+    2. Check file permissions and access
+    3. Download and validate file format manually
+    4. Contact Sabre support for ingestion status
+  </Accordion>
+  
+  <Accordion title="Stale fares being pushed">
+    **Symptom:** Outdated fares appearing in pushed files
+    
+    **Cause:** Cache TTL not properly managed
+    
+    **Solution:**
+    - Verify `expiresAt` field in fare entities
+    - Check cache invalidation is working
+    - Review TTL bucket configuration
+  </Accordion>
+</AccordionGroup>
+
+## Best Practices
+
+<CardGroup cols={2}>
+  <Card title="Monitor Regularly" icon="chart-line">
+    Set up alerts for validation failures and dropped files to catch issues early.
+  </Card>
+  <Card title="Test Changes" icon="flask">
+    Test any configuration changes in staging before production rollout.
+  </Card>
+  <Card title="Verify File Format" icon="file-check">
+    Periodically download and validate pushed files match Sabre's expected format.
+  </Card>
+  <Card title="Review Metrics" icon="gauge">
+    Track push success rates by provider to identify problematic integrations.
+  </Card>
+</CardGroup>
+
+## Related Documentation
+
+- [Fare Caching](/architecture/fare-caching) - How fares are cached
+- [Provider Integrations](/architecture/provider-integrations) - How LCC providers are integrated
+- [Services](/architecture/services) - Flight Offer Aggregator service details

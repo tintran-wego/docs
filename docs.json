@@ -46,7 +46,8 @@
               "architecture/search-flow",
               "architecture/fare-caching",
               "architecture/provider-integrations",
-              "architecture/ipcc-selection"
+              "architecture/ipcc-selection",
+              "architecture/lcc-fares-sabre"
             ]
           },
           {
